@@ -1,0 +1,125 @@
+@import 'tailwindcss';
+@import '@fontsource-variable/inter';
+
+/* Shramik CRM design system (wireframe artboard 1): Inter, 8 px grid, 8 px control radius, 12 px card radius. */
+@theme {
+  --font-sans: 'Inter Variable', Inter, ui-sans-serif, system-ui, sans-serif;
+
+  --color-brand: #ee6a3a; /* primary buttons, active nav, highlights; black text on it (6.1:1) */
+  --color-brand-hover: #e45a28;
+  --color-brand-tint: #fdece5;
+  --color-ink: #b8481c; /* links and orange text on white (5.3:1) */
+  --color-green: #007518; /* success, approvals, chart series; white text 5.9:1 */
+  --color-green-hover: #00610f;
+  --color-green-tint: #e6f2e8;
+  --color-text: #111111;
+  --color-canvas: #f6f6f4;
+  --color-line: #e3e3df;
+  --color-muted: #5f5f5a;
+  --color-danger: #b42318;
+  --color-danger-hover: #9a1d13;
+  --color-danger-tint: #fdecea;
+  --color-warn: #fff4d6;
+  --color-warn-ink: #7a5600;
+  --color-grey-tint: #efefec;
+
+  --radius-control: 8px;
+  --radius-card: 12px;
+
+  --text-title: 26px;
+  --text-title--line-height: 32px;
+  --text-title--font-weight: 700;
+  --text-section: 16px;
+  --text-section--line-height: 24px;
+  --text-label: 13px;
+  --text-helper: 12.5px;
+}
+
+@layer base {
+  html,
+  body {
+    background: var(--color-canvas);
+    color: var(--color-text);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    -webkit-font-smoothing: antialiased;
+  }
+  * {
+    border-color: var(--color-line);
+  }
+  :focus-visible {
+    outline: 2px solid var(--color-ink);
+    outline-offset: 2px;
+  }
+  button:not(:disabled),
+  [role='button'] {
+    cursor: pointer;
+  }
+}
+
+@layer components {
+  .page-title {
+    font-size: 26px;
+    line-height: 32px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .section-title {
+    font-size: 16px;
+    line-height: 24px;
+    font-weight: 600;
+  }
+  .kpi-value {
+    font-size: 26px;
+    line-height: 32px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .th {
+    font-size: 12px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.02em;
+    color: var(--color-muted);
+  }
+  .link {
+    color: var(--color-ink);
+    font-weight: 500;
+  }
+  .link:hover {
+    text-decoration: underline;
+  }
+  .card {
+    background: #fff;
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-card);
+  }
+}
+
+/* Loading skeleton shimmer */
+@keyframes shimmer {
+  0% { background-position: -200px 0; }
+  100% { background-position: calc(200px + 100%) 0; }
+}
+.skeleton {
+  background: linear-gradient(90deg, #ececea 0px, #f5f5f3 80px, #ececea 160px);
+  background-size: 200px 100%;
+  animation: shimmer 1.2s infinite linear;
+  border-radius: 6px;
+}
+
+/* Grid items default to min-width:auto and would grow to fit wide tables, pushing the page
+   sideways on phones. Let them shrink; wide content scrolls inside its own container. */
+.grid > * {
+  min-width: 0;
+}
+
+/* Absolutely positioned descendants (e.g. the hidden native inputs behind checkboxes) must be
+   positioned against their scroll container, or they widen the page beyond the viewport.
+   Base layer, so an explicit `absolute`/`sticky` utility on the same element still wins. */
+@layer base {
+  .overflow-x-auto,
+  .overflow-auto {
+    position: relative;
+  }
+}

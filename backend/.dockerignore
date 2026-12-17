@@ -1,0 +1,11 @@
+node_modules
+dist
+dist-*
+storage
+.env
+.env.*
+!.env.example
+coverage
+*.log
+tsconfig.tsbuildinfo
+src/generated

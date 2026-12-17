@@ -1,0 +1,834 @@
+// Shramik CRM database schema.
+// Core data model from the requirements PDF: users, roles, sessions; customers, identities,
+// tags, custom fields, notes, consents and suppressions; products, categories, variations
+// (mirrored from WooCommerce); orders and order items; import jobs and rows; sync events and
+// runs; segments, lists and members; crop calendars and season products; WhatsApp templates,
+// campaigns, recipients and message events; audit logs.
+
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Access ─────────────────────────────
+
+enum UserStatus {
+  ACTIVE
+  INVITED
+  DEACTIVATED
+}
+
+model Role {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String   @unique // super_admin, manager, marketing_executive, sales_executive
+  name        String
+  permissions String[]
+  editable    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  users       User[]
+
+  @@map("roles")
+}
+
+model User {
+  id               String     @id @default(uuid()) @db.Uuid
+  email            String     @unique
+  name             String
+  passwordHash     String
+  roleId           String     @db.Uuid
+  role             Role       @relation(fields: [roleId], references: [id])
+  status           UserStatus @default(ACTIVE)
+  // 2FA fields are present so TOTP can be switched on later without a schema rebuild.
+  twoFactorEnabled Boolean    @default(false)
+  totpSecretEnc    String?
+  failedLoginCount Int        @default(0)
+  lockedUntil      DateTime?
+  lastLoginAt      DateTime?
+  passwordChangedAt DateTime?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+
+  sessions          Session[]
+  resetTokens       PasswordResetToken[]
+  assignedCustomers Customer[]           @relation("AssignedCustomers")
+  notes             CustomerNote[]
+
+  @@map("users")
+}
+
+/// One sign-in on one device. Its refresh tokens form a rotation family.
+model Session {
+  id           String         @id @default(uuid()) @db.Uuid
+  userId       String         @db.Uuid
+  user         User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  userAgent    String?
+  ip           String?
+  persistent   Boolean        @default(false)
+  createdAt    DateTime       @default(now())
+  lastUsedAt   DateTime       @default(now())
+  expiresAt    DateTime
+  revokedAt    DateTime?
+  revokedReason String?
+  refreshTokens RefreshToken[]
+
+  @@index([userId])
+  @@map("sessions")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  sessionId String    @db.Uuid
+  session   Session   @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  createdAt DateTime  @default(now())
+  usedAt    DateTime?
+  expiresAt DateTime
+
+  @@index([sessionId])
+  @@map("refresh_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
+  ip        String?
+
+  @@map("password_reset_tokens")
+}
+
+/// Append-only. A database trigger (see migration) rejects UPDATE and DELETE.
+model AuditLog {
+  id          String   @id @default(uuid()) @db.Uuid
+  at          DateTime @default(now())
+  userId      String?  @db.Uuid
+  userName    String?
+  userRole    String?
+  action      String
+  module      String
+  recordType  String?
+  recordId    String?
+  recordLabel String?
+  details     String?
+  before      Json?
+  after       Json?
+  ip          String?
+  userAgent   String?
+
+  @@index([at])
+  @@index([userId])
+  @@index([module, action])
+  @@map("audit_logs")
+}
+
+model Setting {
+  key         String   @id
+  value       Json
+  updatedById String?  @db.Uuid
+  updatedAt   DateTime @updatedAt
+
+  @@map("settings")
+}
+
+// ───────────────────────────── Customers ─────────────────────────────
+
+enum CustomerSource {
+  WOO_REGISTERED
+  WOO_GUEST
+  EXCEL_IMPORT
+  MANUAL
+}
+
+enum CustomerStatus {
+  ACTIVE
+  ARCHIVED
+  MERGED
+}
+
+enum ConsentStatus {
+  OPTED_IN
+  UNVERIFIED
+  OPTED_OUT
+  NOT_GIVEN
+}
+
+model Customer {
+  id            String         @id @default(uuid()) @db.Uuid
+  seq           Int            @unique @default(autoincrement())
+  code          String         @unique // CUST-00482
+  fullName      String
+  mobile        String? // normalised E.164 (+91XXXXXXXXXX)
+  mobileValid   Boolean        @default(false)
+  email         String?
+  source        CustomerSource
+  wooCustomerId Int?
+
+  address  String?
+  city     String?
+  district String?
+  state    String?
+  pincode  String?
+  country  String  @default("India")
+
+  cropTypes    String[]
+  customFields Json     @default("{}")
+
+  consentStatus   ConsentStatus @default(NOT_GIVEN)
+  consentSource   String?
+  consentAt       DateTime?
+  consentEvidence String?
+  optedOutAt      DateTime?
+  optOutReason    String?
+
+  status       CustomerStatus @default(ACTIVE)
+  archivedAt   DateTime?
+  archivedById String?        @db.Uuid
+  archiveReason String?
+  mergedIntoId String?        @db.Uuid
+  mergedInto   Customer?      @relation("Merges", fields: [mergedIntoId], references: [id])
+  mergedFrom   Customer[]     @relation("Merges")
+
+  assignedToId String? @db.Uuid
+  assignedTo   User?   @relation("AssignedCustomers", fields: [assignedToId], references: [id])
+
+  importJobId String? @db.Uuid
+
+  // Purchase stats, recalculated whenever orders change. Used by lists, segments and reports.
+  orderCount    Int       @default(0)
+  totalSpend    Decimal   @default(0) @db.Decimal(14, 2)
+  maxOrderValue Decimal   @default(0) @db.Decimal(14, 2)
+  firstOrderAt  DateTime?
+  lastOrderAt   DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tags        CustomerTag[]
+  notes       CustomerNote[]
+  orders      Order[]
+  consents    ConsentRecord[]
+  listMembers ListMember[]
+  recipients  CampaignRecipient[]
+
+  @@index([mobile])
+  @@index([email])
+  @@index([wooCustomerId])
+  @@index([state, district])
+  @@index([pincode])
+  @@index([status])
+  @@index([lastOrderAt])
+  @@index([consentStatus])
+  @@map("customers")
+}
+
+model Tag {
+  id        String        @id @default(uuid()) @db.Uuid
+  name      String        @unique
+  createdAt DateTime      @default(now())
+  customers CustomerTag[]
+
+  @@map("tags")
+}
+
+model CustomerTag {
+  customerId String   @db.Uuid
+  tagId      String   @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  tag        Tag      @relation(fields: [tagId], references: [id], onDelete: Cascade)
+  createdAt  DateTime @default(now())
+
+  @@id([customerId, tagId])
+  @@index([tagId])
+  @@map("customer_tags")
+}
+
+enum CustomFieldType {
+  TEXT
+  NUMBER
+  SELECT
+  MULTI_SELECT
+  DATE
+}
+
+model CustomFieldDefinition {
+  id            String          @id @default(uuid()) @db.Uuid
+  key           String          @unique
+  label         String
+  type          CustomFieldType
+  options       String[]
+  usedInFilters Boolean         @default(true)
+  sortOrder     Int             @default(0)
+  createdAt     DateTime        @default(now())
+
+  @@map("custom_field_definitions")
+}
+
+model CustomerNote {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @db.Uuid
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  authorId   String?  @db.Uuid
+  author     User?    @relation(fields: [authorId], references: [id])
+  body       String
+  createdAt  DateTime @default(now())
+
+  @@index([customerId])
+  @@map("customer_notes")
+}
+
+/// Consent history: every change of marketing consent with its source and evidence.
+model ConsentRecord {
+  id           String        @id @default(uuid()) @db.Uuid
+  customerId   String        @db.Uuid
+  customer     Customer      @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  status       ConsentStatus
+  source       String?
+  evidence     String?
+  reason       String?
+  recordedById String?       @db.Uuid
+  recordedAt   DateTime      @default(now())
+
+  @@index([customerId])
+  @@map("consent_records")
+}
+
+model Suppression {
+  id         String   @id @default(uuid()) @db.Uuid
+  mobile     String   @unique
+  customerId String?  @db.Uuid
+  reason     String
+  source     String   @default("MANUAL") // MANUAL | SYSTEM
+  addedById  String?  @db.Uuid
+  addedBy    String?
+  createdAt  DateTime @default(now())
+
+  @@map("suppressions")
+}
+
+enum DuplicateStatus {
+  OPEN
+  MERGED
+  DISMISSED
+}
+
+model DuplicatePair {
+  id           String          @id @default(uuid()) @db.Uuid
+  customerAId  String          @db.Uuid
+  customerBId  String          @db.Uuid
+  matchedOn    String
+  foundBy      String // IMPORT | SYNC | SCAN | MANUAL
+  status       DuplicateStatus @default(OPEN)
+  skippedAt    DateTime?
+  resolvedById String?         @db.Uuid
+  resolvedAt   DateTime?
+  createdAt    DateTime        @default(now())
+
+  @@unique([customerAId, customerBId])
+  @@index([status])
+  @@map("duplicate_pairs")
+}
+
+model MergeRecord {
+  id           String   @id @default(uuid()) @db.Uuid
+  survivorId   String   @db.Uuid
+  mergedId     String   @db.Uuid
+  fieldChoices Json
+  mergedSnapshot Json
+  mergedById   String?  @db.Uuid
+  createdAt    DateTime @default(now())
+
+  @@index([survivorId])
+  @@map("merge_records")
+}
+
+// ───────────────────────────── WooCommerce mirror ─────────────────────────────
+
+model ProductCategory {
+  id            String                @id @default(uuid()) @db.Uuid
+  wooCategoryId Int                   @unique
+  name          String
+  slug          String?
+  parentWooId   Int?
+  products      ProductCategoryLink[]
+  seasonLinks   SeasonAssociation[]
+
+  @@map("product_categories")
+}
+
+model Product {
+  id           String                @id @default(uuid()) @db.Uuid
+  wooProductId Int                   @unique
+  name         String
+  sku          String?
+  type         String?
+  status       String?
+  priceMin     Decimal?              @db.Decimal(14, 2)
+  priceMax     Decimal?              @db.Decimal(14, 2)
+  permalink    String?
+  deletedInWoo Boolean               @default(false)
+  syncedAt     DateTime              @default(now())
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+  categories   ProductCategoryLink[]
+  variations   ProductVariation[]
+  orderItems   OrderItem[]
+  seasonLinks  SeasonAssociation[]
+
+  @@index([name])
+  @@map("products")
+}
+
+model ProductCategoryLink {
+  productId  String          @db.Uuid
+  categoryId String          @db.Uuid
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  category   ProductCategory @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([productId, categoryId])
+  @@map("product_category_links")
+}
+
+model ProductVariation {
+  id             String      @id @default(uuid()) @db.Uuid
+  wooVariationId Int         @unique
+  productId      String      @db.Uuid
+  product        Product     @relation(fields: [productId], references: [id], onDelete: Cascade)
+  label          String
+  sku            String?
+  price          Decimal?    @db.Decimal(14, 2)
+  orderItems     OrderItem[]
+
+  @@map("product_variations")
+}
+
+model Order {
+  id                 String   @id @default(uuid()) @db.Uuid
+  wooOrderId         Int      @unique
+  number             String
+  status             String // pending | processing | on-hold | completed | cancelled | refunded | failed
+  currency           String   @default("INR")
+  total              Decimal  @db.Decimal(14, 2)
+  subtotal           Decimal  @default(0) @db.Decimal(14, 2)
+  shippingTotal      Decimal  @default(0) @db.Decimal(14, 2)
+  discountTotal      Decimal  @default(0) @db.Decimal(14, 2)
+  refundTotal        Decimal  @default(0) @db.Decimal(14, 2)
+  paymentMethodTitle String?
+  customerId         String?  @db.Uuid
+  customer           Customer? @relation(fields: [customerId], references: [id])
+  wooCustomerId      Int?
+  isGuest            Boolean  @default(false)
+  billing            Json     @default("{}")
+  shipping           Json     @default("{}")
+  billingName        String?
+  billingPhone       String?
+  billingEmail       String?
+  billingState       String?
+  placedAt           DateTime
+  paidAt             DateTime?
+  completedAt        DateTime?
+  wooModifiedAt      DateTime?
+  syncedAt           DateTime @default(now())
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  items         OrderItem[]
+  statusHistory OrderStatusEvent[]
+  refunds       OrderRefund[]
+
+  @@index([customerId])
+  @@index([placedAt])
+  @@index([status])
+  @@index([billingState])
+  @@map("orders")
+}
+
+model OrderItem {
+  id             String            @id @default(uuid()) @db.Uuid
+  orderId        String            @db.Uuid
+  order          Order             @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  wooLineId      Int?
+  productId      String?           @db.Uuid
+  product        Product?          @relation(fields: [productId], references: [id])
+  variationId    String?           @db.Uuid
+  variation      ProductVariation? @relation(fields: [variationId], references: [id])
+  wooProductId   Int?
+  wooVariationId Int?
+  name           String
+  sku            String?
+  variationLabel String?
+  quantity       Int
+  price          Decimal           @db.Decimal(14, 2)
+  total          Decimal           @db.Decimal(14, 2)
+
+  @@index([orderId])
+  @@index([productId])
+  @@index([variationId])
+  @@map("order_items")
+}
+
+model OrderStatusEvent {
+  id      String   @id @default(uuid()) @db.Uuid
+  orderId String   @db.Uuid
+  order   Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status  String
+  at      DateTime @default(now())
+  source  String   @default("sync")
+
+  @@index([orderId])
+  @@map("order_status_events")
+}
+
+model OrderRefund {
+  id          String   @id @default(uuid()) @db.Uuid
+  orderId     String   @db.Uuid
+  order       Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  wooRefundId Int      @unique
+  amount      Decimal  @db.Decimal(14, 2)
+  reason      String?
+  refundedAt  DateTime
+
+  @@index([orderId])
+  @@map("order_refunds")
+}
+
+// ───────────────────────────── Sync, import, export jobs ─────────────────────────────
+
+enum SyncEventStatus {
+  QUEUED
+  PROCESSED
+  DUPLICATE_IGNORED
+  RETRYING
+  FAILED
+}
+
+model SyncEvent {
+  id                String          @id @default(uuid()) @db.Uuid
+  source            String          @default("woocommerce")
+  topic             String
+  wooId             Int?
+  deliveryId        String?         @unique
+  payload           Json
+  status            SyncEventStatus @default(QUEUED)
+  attempts          Int             @default(0)
+  error             String?
+  matchedCustomerId String?         @db.Uuid
+  note              String?
+  receivedAt        DateTime        @default(now())
+  processedAt       DateTime?
+
+  @@index([receivedAt])
+  @@index([status])
+  @@map("sync_events")
+}
+
+model SyncRun {
+  id            String    @id @default(uuid()) @db.Uuid
+  kind          String // MIGRATION | RECONCILIATION | ORDER | RANGE | PRODUCTS
+  status        String    @default("QUEUED") // QUEUED | RUNNING | COMPLETED | FAILED
+  params        Json      @default("{}")
+  stats         Json      @default("{}")
+  error         String?
+  triggeredById String?   @db.Uuid
+  startedAt     DateTime?
+  finishedAt    DateTime?
+  createdAt     DateTime  @default(now())
+
+  @@index([kind, createdAt])
+  @@map("sync_runs")
+}
+
+model ImportJob {
+  id               String      @id @default(uuid()) @db.Uuid
+  batchNo          Int         @unique @default(autoincrement())
+  fileName         String
+  storedPath       String
+  sheetName        String?
+  status           String      @default("UPLOADED") // UPLOADED | VALIDATED | QUEUED | RUNNING | COMPLETED | FAILED | CANCELLED
+  uploadedById     String?     @db.Uuid
+  uploadedByName   String?
+  headers          String[]
+  totalRows        Int         @default(0)
+  mapping          Json        @default("{}")
+  duplicateAction  String      @default("FILL_EMPTY") // SKIP | FILL_EMPTY | UPDATE_SELECTED | REVIEW
+  updateFields     String[]
+  consentStatus    ConsentStatus @default(UNVERIFIED)
+  consentEvidence  String?
+  tagNames         String[]
+  validRows        Int         @default(0)
+  errorRows        Int         @default(0)
+  duplicateRows    Int         @default(0)
+  createdCount     Int         @default(0)
+  updatedCount     Int         @default(0)
+  reviewCount      Int         @default(0)
+  skippedCount     Int         @default(0)
+  failedCount      Int         @default(0)
+  processedRows    Int         @default(0)
+  batchSize        Int         @default(100)
+  error            String?
+  startedAt        DateTime?
+  finishedAt       DateTime?
+  createdAt        DateTime    @default(now())
+  rows             ImportRow[]
+
+  @@map("import_jobs")
+}
+
+model ImportRow {
+  id                String    @id @default(uuid()) @db.Uuid
+  jobId             String    @db.Uuid
+  job               ImportJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  rowNumber         Int
+  raw               Json
+  normalized        Json      @default("{}")
+  result            String // VALID | ERROR | DUPLICATE | CREATED | UPDATED | SKIPPED | REVIEW | FAILED
+  errors            String[]
+  notes             String[]
+  matchedCustomerId String?   @db.Uuid
+  processed         Boolean   @default(false)
+
+  @@unique([jobId, rowNumber])
+  @@index([jobId, result])
+  @@map("import_rows")
+}
+
+model ExportJob {
+  id            String    @id @default(uuid()) @db.Uuid
+  kind          String // CUSTOMERS | LIST | REPORT | AUDIT | CAMPAIGN_RECIPIENTS | ORDERS
+  description   String
+  params        Json      @default("{}")
+  format        String // CSV | XLSX
+  status        String    @default("QUEUED") // QUEUED | RUNNING | READY | FAILED | EXPIRED
+  rowCount      Int?
+  filePath      String?
+  fileName      String?
+  requestedById String?   @db.Uuid
+  requestedBy   String?
+  error         String?
+  expiresAt     DateTime?
+  createdAt     DateTime  @default(now())
+  completedAt   DateTime?
+
+  @@index([createdAt])
+  @@map("export_jobs")
+}
+
+// ───────────────────────────── Segments, seasons and lists ─────────────────────────────
+
+model Segment {
+  id            String    @id @default(uuid()) @db.Uuid
+  name          String
+  description   String?
+  rules         Json
+  isSeasonal    Boolean   @default(false)
+  calendarEntryIds String[]
+  ownerId       String?   @db.Uuid
+  ownerName     String?
+  lastCount     Int?
+  lastCountedAt DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  lists         List[]
+
+  @@map("segments")
+}
+
+enum ListType {
+  STATIC
+  DYNAMIC
+}
+
+model List {
+  id              String       @id @default(uuid()) @db.Uuid
+  name            String
+  type            ListType
+  segmentId       String?      @db.Uuid
+  segment         Segment?     @relation(fields: [segmentId], references: [id])
+  rules           Json?
+  sourceLabel     String?
+  ownerId         String?      @db.Uuid
+  ownerName       String?
+  memberCount     Int          @default(0)
+  eligibleCount   Int          @default(0)
+  lastRefreshedAt DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  members         ListMember[]
+
+  @@map("lists")
+}
+
+model ListMember {
+  listId     String   @db.Uuid
+  customerId String   @db.Uuid
+  list       List     @relation(fields: [listId], references: [id], onDelete: Cascade)
+  customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  addedAt    DateTime @default(now())
+
+  @@id([listId, customerId])
+  @@index([customerId])
+  @@map("list_members")
+}
+
+model CropCalendarEntry {
+  id               String    @id @default(uuid()) @db.Uuid
+  state            String
+  crop             String
+  season           String?
+  seasonStartMonth Int?
+  seasonEndMonth   Int?
+  promoMonths      Int[]
+  linkedProductIds  String[]
+  linkedCategoryIds String[]
+  approvalStatus   String    @default("AWAITING") // AWAITING | APPROVED
+  approvedById     String?   @db.Uuid
+  approvedAt       DateTime?
+  notes            String?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@map("crop_calendar_entries")
+}
+
+model SeasonAssociation {
+  id         String           @id @default(uuid()) @db.Uuid
+  productId  String?          @db.Uuid
+  product    Product?         @relation(fields: [productId], references: [id], onDelete: Cascade)
+  categoryId String?          @db.Uuid
+  category   ProductCategory? @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  seasons    String[]
+  purpose    String
+  states     String[]
+  createdAt  DateTime         @default(now())
+
+  @@map("season_associations")
+}
+
+// ───────────────────────────── WhatsApp ─────────────────────────────
+
+model WaTemplate {
+  id                 String   @id @default(uuid()) @db.Uuid
+  providerTemplateId String?
+  name               String
+  language           String
+  category           String // MARKETING | UTILITY | AUTHENTICATION
+  status             String // APPROVED | PENDING | REJECTED | PAUSED | DISABLED
+  headerType         String? // TEXT | IMAGE | VIDEO | DOCUMENT
+  bodyText           String
+  variableCount      Int      @default(0)
+  buttons            Json     @default("[]")
+  components         Json     @default("[]")
+  syncedAt           DateTime @default(now())
+
+  @@unique([name, language])
+  @@map("wa_templates")
+}
+
+enum CampaignStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  SCHEDULED
+  SENDING
+  PAUSED
+  COMPLETED
+  REJECTED
+  CANCELLED
+  FAILED
+}
+
+model Campaign {
+  id              String         @id @default(uuid()) @db.Uuid
+  name            String
+  status          CampaignStatus @default(DRAFT)
+  templateId      String?        @db.Uuid
+  templateName    String?
+  language        String?
+  headerMediaUrl  String?
+  headerMediaName String?
+  variables       Json           @default("[]") // [{ index, source, value, fallback }]
+  audience        Json           @default("{}") // { listIds, segmentIds, rules, customerIds }
+  audienceLabel   String?
+  sendMode        String         @default("NOW") // NOW | SCHEDULED
+  scheduledAt     DateTime?
+  createdById     String?        @db.Uuid
+  createdByName   String?
+  submittedAt     DateTime?
+  approvedById    String?        @db.Uuid
+  approvedByName  String?
+  approvedAt      DateTime?
+  rejectedByName  String?
+  rejectionReason String?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  checklist       Json           @default("{}")
+  lastTestAt      DateTime?
+  lastTestTo      String?
+  lastTestStatus  String?
+  estimate        Json           @default("{}") // counts from the last audience estimate
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  recipients      CampaignRecipient[]
+  events          CampaignEvent[]
+
+  @@index([status])
+  @@map("campaigns")
+}
+
+model CampaignRecipient {
+  id                String    @id @default(uuid()) @db.Uuid
+  campaignId        String    @db.Uuid
+  campaign          Campaign  @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  customerId        String?   @db.Uuid
+  customer          Customer? @relation(fields: [customerId], references: [id])
+  mobile            String
+  name              String?
+  variables         Json      @default("[]")
+  status            String    @default("QUEUED") // QUEUED | SUBMITTED | SENT | DELIVERED | READ | FAILED | REJECTED | CANCELLED
+  providerMessageId String?   @unique
+  failureReason     String?
+  retryable         Boolean   @default(false)
+  attempts          Int       @default(0)
+  lastUpdateAt      DateTime  @default(now())
+  createdAt         DateTime  @default(now())
+
+  @@unique([campaignId, mobile])
+  @@index([campaignId, status])
+  @@index([customerId])
+  @@map("campaign_recipients")
+}
+
+model CampaignEvent {
+  id         String   @id @default(uuid()) @db.Uuid
+  campaignId String   @db.Uuid
+  campaign   Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  type       String
+  detail     String?
+  userName   String?
+  at         DateTime @default(now())
+
+  @@index([campaignId])
+  @@map("campaign_events")
+}
+
+model MessageEvent {
+  id                String   @id @default(uuid()) @db.Uuid
+  providerMessageId String?
+  status            String
+  payload           Json
+  processed         Boolean  @default(false)
+  error             String?
+  receivedAt        DateTime @default(now())
+
+  @@index([providerMessageId])
+  @@map("message_events")
+}
